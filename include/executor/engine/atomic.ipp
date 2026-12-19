@@ -418,6 +418,7 @@ Executor::atomicWait(Runtime::Instance::MemoryInstance &MemInst,
     // before calling notify_all(), ensuring we either see StopToken here or
     // get woken by the subsequent notify_all().
     if (unlikely(StopToken.load(std::memory_order_acquire) != 0)) {
+      WaiterIterator->second.Notified = true;
       return Unexpect(ErrCode::Value::Interrupted);
     }
     if (WaiterIterator->second.Notified) {
@@ -430,6 +431,7 @@ Executor::atomicWait(Runtime::Instance::MemoryInstance &MemInst,
       WaitResult = WaiterIterator->second.Cond.wait_until(Locker, *Until);
     }
     if (unlikely(StopToken.load(std::memory_order_relaxed) != 0)) {
+      WaiterIterator->second.Notified = true;
       return Unexpect(ErrCode::Value::Interrupted);
     }
     if (WaiterIterator->second.Notified) {
@@ -438,6 +440,7 @@ Executor::atomicWait(Runtime::Instance::MemoryInstance &MemInst,
       return static_cast<uint64_t>(0); // ok
     }
     if (WaitResult == std::cv_status::timeout) {
+      WaiterIterator->second.Notified = true;
       return static_cast<uint64_t>(2); // Timed-out
     }
   }
