@@ -381,8 +381,12 @@ Executor::atomicWait(Runtime::Instance::MemoryInstance &MemInst,
 
   std::optional<std::chrono::time_point<std::chrono::steady_clock>> Until;
   if (Timeout >= 0) {
-    Until.emplace(std::chrono::steady_clock::now() +
-                  std::chrono::nanoseconds(Timeout));
+    // A deadline centuries away can overflow the clocks, so wait without one.
+    constexpr std::chrono::hours MaxDuration(24 * 365 * 100);
+    const std::chrono::nanoseconds Duration(Timeout);
+    if (Duration < MaxDuration) {
+      Until.emplace(std::chrono::steady_clock::now() + Duration);
+    }
   }
 
   auto *AtomicObj = MemInst.getPointer<std::atomic<T> *>(Address);

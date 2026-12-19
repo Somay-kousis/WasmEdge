@@ -25,6 +25,7 @@
 
 #include <chrono>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -578,6 +579,11 @@ TEST(ThreadTest, AtomicWaitNotify) {
     {
       SCOPED_TRACE("two waiters");
       NotifyTwice(2, TenSeconds);
+    }
+    {
+      SCOPED_TRACE("the largest timeout");
+      NotifyTwice(1,
+                  static_cast<uint64_t>(std::numeric_limits<int64_t>::max()));
     }
   }
 }
