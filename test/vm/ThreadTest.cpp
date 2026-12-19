@@ -23,11 +23,15 @@
 
 #include "gtest/gtest.h"
 
+#include <chrono>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -39,6 +43,7 @@ TEST(ThreadTest, AtomicWaitNotify) {
   //
   //   1.  On a 32-bit memory.
   //   2.  On a 64-bit memory.
+  //   3.  With waiting threads.
 
   // On a 32-bit memory.
   {
@@ -492,6 +497,93 @@ TEST(ThreadTest, AtomicWaitNotify) {
         ASSERT_EQ((*Result)[0].second.getCode(), WasmEdge::TypeCode::I32);
         EXPECT_EQ((*Result)[0].first.get<uint32_t>(), UINT32_C(1));
       }
+    }
+  }
+
+  // With waiting threads.
+  {
+    // (module
+    //   (memory (export "memory") 1 1 shared)
+    //   (func (export "notify-twice") (param i32) (result i32)
+    //     (i32.add
+    //       (memory.atomic.notify (local.get 0) (i32.const 1))
+    //       (memory.atomic.notify (local.get 0) (i32.const 1))))
+    //   (func (export "wait32") (param i32 i32 i64) (result i32)
+    //     (memory.atomic.wait32 (local.get 0) (local.get 1) (local.get 2))))
+    std::array<WasmEdge::Byte, 106> Wasm{
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0d, 0x02, 0x60,
+        0x01, 0x7f, 0x01, 0x7f, 0x60, 0x03, 0x7f, 0x7f, 0x7e, 0x01, 0x7f, 0x03,
+        0x03, 0x02, 0x00, 0x01, 0x05, 0x04, 0x01, 0x03, 0x01, 0x01, 0x07, 0x22,
+        0x03, 0x06, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, 0x02, 0x00, 0x0c, 0x6e,
+        0x6f, 0x74, 0x69, 0x66, 0x79, 0x2d, 0x74, 0x77, 0x69, 0x63, 0x65, 0x00,
+        0x00, 0x06, 0x77, 0x61, 0x69, 0x74, 0x33, 0x32, 0x00, 0x01, 0x0a, 0x22,
+        0x02, 0x13, 0x00, 0x20, 0x00, 0x41, 0x01, 0xfe, 0x00, 0x02, 0x00, 0x20,
+        0x00, 0x41, 0x01, 0xfe, 0x00, 0x02, 0x00, 0x6a, 0x0b, 0x0c, 0x00, 0x20,
+        0x00, 0x20, 0x01, 0x20, 0x02, 0xfe, 0x01, 0x02, 0x00, 0x0b};
+    WasmEdge::Configure Conf;
+    Conf.addProposal(WasmEdge::Proposal::Threads);
+    WasmEdge::VM::VM VM(Conf);
+    ASSERT_TRUE(VM.loadWasm(Wasm));
+    ASSERT_TRUE(VM.validate());
+    ASSERT_TRUE(VM.instantiate());
+    auto *MemInst = VM.getActiveModule()->findMemoryExports("memory");
+    ASSERT_NE(MemInst, nullptr);
+    // Start the waiters, notify twice, and check the woken count and results.
+    auto NotifyTwice = [&](const size_t Waiters, const uint64_t Timeout) {
+      std::vector<WasmEdge::Async<WasmEdge::Expect<
+          std::vector<std::pair<WasmEdge::ValVariant, WasmEdge::ValType>>>>>
+          Waits;
+      for (size_t I = 0; I < Waiters; ++I) {
+        Waits.push_back(
+            VM.asyncExecute("wait32",
+                            std::initializer_list<WasmEdge::ValVariant>{
+                                UINT32_C(0), UINT32_C(0), Timeout},
+                            {WasmEdge::ValType(WasmEdge::TypeCode::I32),
+                             WasmEdge::ValType(WasmEdge::TypeCode::I32),
+                             WasmEdge::ValType(WasmEdge::TypeCode::I64)}));
+      }
+      bool ReturnedEarly = false;
+      for (size_t Queued = 0; Queued < Waiters && !ReturnedEarly;) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        for (const auto &Wait : Waits) {
+          ReturnedEarly |= Wait.waitFor(std::chrono::milliseconds(0));
+        }
+        std::unique_lock<std::mutex> Lock(MemInst->getWaiterMapMutex());
+        Queued = MemInst->getWaiterMap().size();
+      }
+      EXPECT_FALSE(ReturnedEarly);
+      auto Woken =
+          VM.execute("notify-twice",
+                     std::initializer_list<WasmEdge::ValVariant>{UINT32_C(0)},
+                     {WasmEdge::ValType(WasmEdge::TypeCode::I32)});
+      EXPECT_TRUE(Woken);
+      if (Woken) {
+        EXPECT_EQ((*Woken)[0].first.get<uint32_t>(), Waiters);
+      }
+      for (const auto &Wait : Waits) {
+        if (!Wait.waitFor(std::chrono::seconds(30))) {
+          VM.stop();
+        }
+        auto Result = Wait.get();
+        EXPECT_TRUE(Result);
+        if (Result) {
+          EXPECT_EQ((*Result)[0].first.get<uint32_t>(), UINT32_C(0));
+        }
+      }
+    };
+    const uint64_t TenSeconds = UINT64_C(10000000000);
+    {
+      SCOPED_TRACE("one waiter");
+      NotifyTwice(1, TenSeconds);
+    }
+    {
+      SCOPED_TRACE("two waiters");
+      NotifyTwice(2, TenSeconds);
+    }
+    {
+      SCOPED_TRACE("the largest timeout");
+      NotifyTwice(1,
+                  static_cast<uint64_t>(std::numeric_limits<int64_t>::max()));
     }
   }
 }

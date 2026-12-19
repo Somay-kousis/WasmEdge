@@ -381,8 +381,12 @@ Executor::atomicWait(Runtime::Instance::MemoryInstance &MemInst,
 
   std::optional<std::chrono::time_point<std::chrono::steady_clock>> Until;
   if (Timeout >= 0) {
-    Until.emplace(std::chrono::steady_clock::now() +
-                  std::chrono::nanoseconds(Timeout));
+    // A deadline centuries away can overflow the clocks, so wait without one.
+    constexpr std::chrono::hours MaxDuration(24 * 365 * 100);
+    const std::chrono::nanoseconds Duration(Timeout);
+    if (Duration < MaxDuration) {
+      Until.emplace(std::chrono::steady_clock::now() + Duration);
+    }
   }
 
   auto *AtomicObj = MemInst.getPointer<std::atomic<T> *>(Address);
@@ -418,6 +422,7 @@ Executor::atomicWait(Runtime::Instance::MemoryInstance &MemInst,
     // before calling notify_all(), ensuring we either see StopToken here or
     // get woken by the subsequent notify_all().
     if (unlikely(StopToken.load(std::memory_order_acquire) != 0)) {
+      WaiterIterator->second.Notified = true;
       return Unexpect(ErrCode::Value::Interrupted);
     }
     if (WaiterIterator->second.Notified) {
@@ -430,6 +435,7 @@ Executor::atomicWait(Runtime::Instance::MemoryInstance &MemInst,
       WaitResult = WaiterIterator->second.Cond.wait_until(Locker, *Until);
     }
     if (unlikely(StopToken.load(std::memory_order_relaxed) != 0)) {
+      WaiterIterator->second.Notified = true;
       return Unexpect(ErrCode::Value::Interrupted);
     }
     if (WaiterIterator->second.Notified) {
@@ -438,6 +444,7 @@ Executor::atomicWait(Runtime::Instance::MemoryInstance &MemInst,
       return static_cast<uint64_t>(0); // ok
     }
     if (WaitResult == std::cv_status::timeout) {
+      WaiterIterator->second.Notified = true;
       return static_cast<uint64_t>(2); // Timed-out
     }
   }

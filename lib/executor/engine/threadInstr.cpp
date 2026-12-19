@@ -60,6 +60,9 @@ Executor::atomicNotify(Runtime::Instance::MemoryInstance &MemInst,
        ++Iterator) {
     {
       std::unique_lock<std::mutex> WaiterLocker(Iterator->second.Mutex);
+      if (Iterator->second.Notified) {
+        continue;
+      }
       Iterator->second.Notified = true;
     }
     Iterator->second.Cond.notify_all();
